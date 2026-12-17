@@ -11,6 +11,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
+#include <QProcess>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QUrl>
 #include <QFileInfo>
@@ -145,20 +147,39 @@ Places::Places(const QString &home, QObject *parent)
     connect(&m_mounts, &QFutureWatcherBase::finished, this, &Places::mountsRead);
     m_poll.setInterval(15000);
     connect(&m_poll, &QTimer::timeout, this, &Places::refresh);
-    if (m_realHome)
+    if (m_realHome) {
         m_poll.start();
+        // Avahi, too, rides the poll: one browse in flight at a time, let
+        // go of if the network doesn't answer in time. A machine without
+        // avahi-browse simply skips discovery (m_avahiMissing).
+        m_discoveryTimer.setSingleShot(true);
+        connect(&m_discoveryTimer, &QTimer::timeout, &m_discovery, &QProcess::kill);
+        connect(&m_discovery, &QProcess::finished, this, &Places::discoveredServers);
+        connect(&m_discovery, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart)
+                m_avahiMissing = true;
+        });
+    }
     refresh();
 }
 
 void Places::refresh() {
     // Told only when a list changed: each time it's told, the sidebar
     // makes all its rows again, and the poll mostly finds nothing new.
-    const QVariantList places = m_places, pinned = m_pinned, views = m_views;
+    const QVariantList places = m_places, pinned = m_pinned, views = m_views, servers = m_servers;
     refreshPlaces();
     refreshPinned();
+    refreshServers();
     refreshDevices();
-    if (m_places != places || m_pinned != pinned || m_views != views)
+    // Each poll also asks avahi which SMB servers are on the local network;
+    // an answer (or a none) updates the Servers section when it lands.
+    discoverServers();
+    if (m_places != places || m_pinned != pinned || m_views != views || m_servers != servers)
         emit changed();
+}
+
+QString Places::downloadsFolder() const {
+    return userDirectory(QStandardPaths::DownloadLocation, "Downloads");
 }
 
 QString Places::userDirectory(int location, const QString &fallback) const {
@@ -789,6 +810,188 @@ void Places::refreshDevices() {
     // from quitting.
     static QThreadPool *const pool = new QThreadPool;
     m_mounts.setFuture(QtConcurrent::run(pool, &Places::readMounts));
+}
+
+// The remote bookmarks in Folio's bookmark file: an SMB server's share, or
+// another machine's address, kept as a server row to browse, upload to and
+// mount. Each one is a row of its own (the plugin example lists every remote
+// bookmark), so two bookmarks for the same server stay as two shares.
+// Servers avahi has found on the local network join them, unless one of
+// them is already bookmarked; the found ones say so (bookmarked: false),
+// so only the kept ones offer "Remove from the sidebar".
+void Places::refreshServers() {
+    bool readable = false;
+    const QList<FolioBookmark> bookmarks = readBookmarks(&readable);
+    if (!readable)
+        return;
+    QVariantList servers;
+    QSet<QString> hosts;
+    for (const FolioBookmark &entry : bookmarks) {
+        // Remote entries have no local path; their URI is what's mounted.
+        if (!entry.localPath.isEmpty())
+            continue;
+        const QUrl url(entry.uri);
+        if (!url.isValid() || url.scheme().isEmpty() || url.host().isEmpty())
+            continue;
+        const QString scheme = url.scheme().toUpper();
+        const QString label = entry.label.trimmed();
+        hosts.insert(url.host().toLower());
+        servers << QVariantMap{{"name", label.isEmpty() ? url.host() : label},
+                               {"path", entry.uri}, {"icon", QStringLiteral("server")},
+                               {"detail", scheme}, {"host", url.host()}, {"bookmarked", true}};
+    }
+    for (const QVariant &discovered : m_discovered) {
+        const QVariantMap row = discovered.toMap();
+        const QString host = row.value("host").toString().toLower();
+        if (host.isEmpty() || hosts.contains(host))
+            continue;
+        hosts.insert(host);
+        servers << row;
+    }
+    m_servers = servers;
+}
+
+// Asks avahi where the SMB servers on the local network are, off the UI
+// thread, and takes the answer into the Servers section. One browse at a
+// time; one that takes longer than its eight seconds is let go of, and one
+// that finishes badly is tried again on the next poll. A machine without
+// avahi-browse is skipped for good.
+void Places::discoverServers() {
+    if (!m_realHome || m_avahiMissing || m_discovery.state() != QProcess::NotRunning)
+        return;
+    m_discoveryTimer.start(8000);
+    m_discovery.start(QStringLiteral("avahi-browse"),
+                      { QStringLiteral("-r"), QStringLiteral("-t"), QStringLiteral("-p"),
+                        QStringLiteral("_smb._tcp") });
+}
+
+void Places::discoveredServers() {
+    m_discoveryTimer.stop();
+    // Killed on time, or the daemon wasn't running or the browse went wrong:
+    // the last answer stands, and the next poll asks again.
+    if (m_discovery.exitStatus() != QProcess::NormalExit || m_discovery.exitCode() != 0)
+        return;
+    noteDiscoveredServers(QString::fromUtf8(m_discovery.readAllStandardOutput()));
+}
+
+// Takes in what avahi-browse answered: the servers it lists replace the
+// last answer, unless it lists none (a quiet network shouldn't empty the
+// sidebar). Feeding a dump directly lets the parsing be tested without a
+// live avahi.
+void Places::noteDiscoveredServers(const QString &avahiOutput) {
+    const QVariantList servers = parseAvahiServers(avahiOutput);
+    if (!servers.isEmpty())
+        m_discovered = servers;
+    const QVariantList before = m_servers;
+    refreshServers();
+    if (m_servers != before)
+        emit changed();
+}
+
+// avahi-browse -t -p _smb._tcp's answer: one "=" line per resolved service,
+// its fields separated by semicolons (interface, protocol, name, description,
+// domain, hostname, address, port, TXT). The hostname is the row's host when
+// there is one; the address stands in. Spaces inside a field are escaped as
+// the literal \032, and are turned back into spaces. A server avahi lists
+// twice is kept once, by host.
+QVariantList Places::parseAvahiServers(const QString &output) {
+    auto unescaped = [](QString field) {
+        field.replace(QStringLiteral("\\032"), QStringLiteral(" "));
+        return field;
+    };
+    QVariantList servers;
+    QSet<QString> hosts;
+    for (const QString &line : output.split(QLatin1Char('\n'))) {
+        const QStringList fields = line.trimmed().split(QLatin1Char(';'));
+        if (fields.size() < 9 || fields.at(0) != QLatin1String("="))
+            continue;
+        const QString host = unescaped(fields.at(6)).isEmpty() ? unescaped(fields.at(7))
+                                                               : unescaped(fields.at(6));
+        if (host.isEmpty() || hosts.contains(host.toLower()))
+            continue;
+        hosts.insert(host.toLower());
+        servers << QVariantMap{{"name", unescaped(fields.at(3))},
+                               {"path", QStringLiteral("smb://") + host},
+                               {"icon", QStringLiteral("server")},
+                               {"detail", QStringLiteral("SMB")},
+                               {"host", host},
+                               {"bookmarked", false}};
+    }
+    return servers;
+}
+
+// Asks the server at `host` for the shares it offers, with smbclient, off
+// the UI thread: the process runs on its own, and the answer lands when it
+// comes. A host already answered, or being asked, is left alone; one that
+// can't be asked (no smbclient, a password Folio hasn't, no answer in time)
+// is left without a list, to be asked again next time.
+void Places::refreshShares(const QString &host) {
+    if (host.isEmpty() || m_shares.contains(host) || m_sharesLoading.contains(host))
+        return;
+    QProcess *process = new QProcess(this);
+    m_sharesLoading.insert(host);
+    emit sharesChanged();
+    auto settled = [this, process, host](bool answered) {
+        if (!m_sharesLoading.contains(host))
+            return; // Already settled, or never asked.
+        m_sharesLoading.remove(host);
+        if (answered && process->exitStatus() == QProcess::NormalExit && process->exitCode() == 0)
+            m_shares.insert(host, parseShares(QString::fromUtf8(process->readAllStandardOutput())));
+        process->deleteLater();
+        emit sharesChanged();
+    };
+    connect(process, &QProcess::finished, this, [settled](int, QProcess::ExitStatus) { settled(true); });
+    connect(process, &QProcess::errorOccurred, this, [settled](QProcess::ProcessError) { settled(false); });
+    // A server that doesn't answer mustn't keep the question hanging.
+    QTimer::singleShot(10000, process, &QProcess::kill);
+    process->start(QStringLiteral("smbclient"),
+                   { QStringLiteral("-L"), QStringLiteral("//") + host, QStringLiteral("-N") });
+}
+
+// smbclient's answer: a header, a rule of dashes, then one line per share
+// (name, type, comment). Only the shares that can be browsed — those of
+// type Disk — are kept; the pipes (IPC$) and the rest are no use to open.
+// The name is matched up to the type column rather than split on whitespace
+// alone, so share names holding spaces ("Shared Docs") survive.
+QStringList Places::parseShares(const QString &output) {
+    static const QRegularExpression diskLine(
+        QStringLiteral("^(.+?)\\s+Disk(?:\\s+.*)?$"), QRegularExpression::CaseInsensitiveOption);
+    QStringList names;
+    for (const QString &line : output.split(QLatin1Char('\n'))) {
+        const QRegularExpressionMatch match = diskLine.match(line.trimmed());
+        if (!match.hasMatch())
+            continue;
+        const QString name = match.captured(1);
+        // A name stretching over whole columns means the "Disk" the line
+        // matched was a comment, not the type; that line is no share.
+        if (!name.contains(QRegularExpression(QStringLiteral("\\s{2,}"))))
+            names << name;
+    }
+    return names;
+}
+
+// Takes the bookmarked server kept at `uri` out of Folio's bookmark file,
+// and so out of the sidebar's Servers section. Remote bookmarks are the
+// servers; the ones with a local path are pins, and are left alone.
+void Places::forgetServer(const QString &uri) {
+    bool readable = false;
+    QList<FolioBookmark> bookmarks = readBookmarks(&readable);
+    if (!readable) {
+        emit failed(tr("Couldn't remove the server from the sidebar."));
+        return;
+    }
+    const int before = bookmarks.size();
+    bookmarks.erase(std::remove_if(bookmarks.begin(), bookmarks.end(), [&](const FolioBookmark &entry) {
+        return entry.localPath.isEmpty() && entry.uri == uri;
+    }), bookmarks.end());
+    if (bookmarks.size() == before)
+        return;
+    if (!writeBookmarks(bookmarks)) {
+        emit failed(tr("Couldn't remove the server from the sidebar."));
+        return;
+    }
+    refreshServers();
+    emit changed();
 }
 
 void Places::mountsRead() {

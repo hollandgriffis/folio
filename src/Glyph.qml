@@ -77,6 +77,9 @@ Item {
         case "eject": return "M12 5l7 8H5zM5 18h14"
         case "mount": return "M12 14l7-8H5zM5 18h14"
         case "peer": return box(4, 4, 16, 11, r) + "M9 20h6M12 15v5"
+        // A server's share: two stacked boxes with a mark each, as the
+        // plugin example's server.svg draws them.
+        case "server": return box(4, 4, 16, 7, r) + box(4, 13, 16, 7, r) + "M7 7.5h2M7 16.5h2"
         // Machines joined to one another: a network of them.
         case "tailnet": return circle(12, 5, 2.5) + circle(5, 18, 2.5) + circle(19, 18, 2.5) + "M10.8 7.2L6.2 15.8M13.2 7.2l4.6 8.6M7.5 18h9"
         case "folder": return folderBox()

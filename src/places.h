@@ -4,6 +4,7 @@
 #include <QHash>
 #include <QList>
 #include <QObject>
+#include <QProcess>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -28,7 +29,12 @@ class Places : public QObject {
     Q_PROPERTY(QVariantList pinned READ pinned NOTIFY changed)
     Q_PROPERTY(QVariantList views READ views NOTIFY changed)
     Q_PROPERTY(QVariantList devices READ devices NOTIFY changed)
+    Q_PROPERTY(QVariantList servers READ servers NOTIFY changed)
     Q_PROPERTY(QVariantMap mounting READ mounting NOTIFY mountingChanged)
+    // The shares each server was asked for and answered (host -> share
+    // names), and the hosts being asked right now.
+    Q_PROPERTY(QVariantMap shares READ shares NOTIFY sharesChanged)
+    Q_PROPERTY(QStringList sharesLoading READ sharesLoading NOTIFY sharesChanged)
 
 public:
     // `home` is overridable for tests; the real home also consults the XDG
@@ -40,7 +46,13 @@ public:
     QVariantList pinned() const { return m_pinned; }
     QVariantList views() const { return m_views; }
     QVariantList devices() const { return m_devices; }
+    QVariantList servers() const { return m_servers; }
     QVariantMap mounting() const;
+    QVariantMap shares() const { return m_shares; }
+    QStringList sharesLoading() const { return QStringList(m_sharesLoading.cbegin(), m_sharesLoading.cend()); }
+    // Where files downloaded from a server land: the Downloads folder,
+    // wherever user-dirs points.
+    Q_INVOKABLE QString downloadsFolder() const;
 
     Q_INVOKABLE void refresh();
 
@@ -60,6 +72,22 @@ public:
     Q_INVOKABLE void hideFromHome(const QString &path);
     Q_INVOKABLE void showInHome(const QString &path);
     Q_INVOKABLE bool hiddenFromHome(const QString &path) const;
+    // Asks the server at `host` (an SMB machine's name or address) for the
+    // shares it offers, with smbclient, off the UI thread. Answers arrive as
+    // `shares` (and `sharesLoading` while one is out); a server that can't be
+    // asked, or asks for a password Folio hasn't, is simply left without a
+    // list. Already asked and answered hosts are not asked again.
+    Q_INVOKABLE void refreshShares(const QString &host);
+    // Takes the server kept at `uri` out of Folio's bookmark file, and so
+    // out of the sidebar's Servers section. Only a bookmarked server can be
+    // taken away; one avahi merely found on the network is simply dropped
+    // from the list.
+    Q_INVOKABLE void forgetServer(const QString &uri);
+    // Feeds the output of `avahi-browse` (a dump of the machines found on
+    // the local network) into the Servers section. Public so the parsing
+    // can be tested without a live avahi; the app feeds it what the browse
+    // process answered.
+    void noteDiscoveredServers(const QString &avahiOutput);
     // A folder renamed: its pin (and pins under it), or its place among those
     // hidden from Home, follows it to its new name. Saving either failing says
     // so (failed).
@@ -114,6 +142,8 @@ public:
 
 signals:
     void changed();
+    // A server's shares were asked for or answered.
+    void sharesChanged();
     // A drive is about to be let go of: whatever shows a folder on it
     // leaves, so Folio itself doesn't keep it busy.
     void releasing(const QString &root);
@@ -128,6 +158,20 @@ private:
     friend class PlacesDisksTests;
     void refreshPlaces();
     void refreshDevices();
+    // Remote bookmarks (an SMB server's share) read from Folio's bookmark
+    // file, each kept as a server row to browse, upload to, and mount.
+    void refreshServers();
+    // The browsable shares among `smbclient -L`'s answer: the lines of type
+    // Disk, by share name.
+    static QStringList parseShares(const QString &output);
+    // The SMB servers among `avahi-browse -t -p _smb._tcp`'s answer: one
+    // `=` line per machine, its name and address as fields.
+    static QVariantList parseAvahiServers(const QString &output);
+    // Asks avahi which SMB servers are on the local network, off the UI
+    // thread, when one is due: never in tests, never twice at once, and
+    // never again once it's clear avahi-browse isn't installed.
+    void discoverServers();
+    void discoveredServers();
     // Every mount and its free space, read off the UI thread: reading them
     // asks each filesystem, and a network one (an NFS or SMB server that's
     // gone away) can take its time answering, or never answer.
@@ -146,7 +190,19 @@ private:
 
     QString m_home;
     bool m_realHome;
-    QVariantList m_places, m_pinned, m_views, m_devices;
+    QVariantList m_places, m_pinned, m_views, m_devices, m_servers;
+    // Shares answered by each server (host -> share names), and the hosts a
+    // question is out to right now.
+    QVariantMap m_shares;
+    QSet<QString> m_sharesLoading;
+    // The servers avahi last found on the local network, kept between
+    // browses so a poll that finds nothing new leaves the list alone.
+    QVariantList m_discovered;
+    QProcess m_discovery;
+    QTimer m_discoveryTimer;
+    // avahi-browse isn't installed (or can't be started): discovery is
+    // skipped for good rather than retried on every poll.
+    bool m_avahiMissing = false;
     bool m_bookmarkImportFailureReported = false;
     // The names of home's folders left out of its section.
     QStringList m_hidden;

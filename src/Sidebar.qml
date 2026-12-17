@@ -60,6 +60,43 @@ Rectangle {
                 m.target.pathChanged.disconnect(m.onLeft)
         pendingMounts = []
     }
+    // A bare SMB server (no share in the URI) can't mount as a local GVfs
+    // folder on its own, so clicking it opens its menu to pick a share.
+    function isBareSmbServer(server) {
+        const parts = String(server.path || "").split("://")
+        const scheme = parts[0].toLowerCase()
+        if (scheme !== "smb" && scheme !== "cifs")
+            return false
+        const after = parts[1] || ""
+        const slash = after.indexOf("/")
+        return slash === -1 || after.slice(slash + 1).replace(/\/+$/, "").length === 0
+    }
+    // A server connects through the same plumbing as a server address
+    // typed in the path bar: GVfs mounts the address, and the pane goes
+    // where it lands.
+    function openServer(server, near) {
+        if (isBareSmbServer(server) && near) {
+            showServerMenu(server, near)
+            return
+        }
+        cancelPending(target)
+        target.goTyped(server.path)
+    }
+    // A share connects through the server's own scheme, userinfo and port
+    // with the share as the path, as typing the share's address in the path
+    // bar does. A server's address that already holds a path — one that
+    // points at a share itself — has it swapped for the chosen share.
+    function openShare(server, share) {
+        cancelPending(target)
+        let root = String(server.path)
+        const scheme = root.indexOf("://")
+        if (scheme !== -1) {
+            const cut = root.slice(scheme + 3).search(/[/?#]/)
+            if (cut !== -1)
+                root = root.slice(0, scheme + 3 + cut)
+        }
+        target.goTyped(root + "/" + share)
+    }
     function openDrive(drive) {
         if (drive.volume) {
             cancelPending(target)
@@ -83,11 +120,12 @@ Rectangle {
     // Each plugin section's rows, then the row for its view.
     function sectionRows(section) { return section.view ? section.rows.concat([section.view]) : section.rows }
     readonly property var pluginRows: plugins.sections.reduce((all, section) => all.concat(sectionRows(section)), [])
-    readonly property var rows: [].concat(places.places, places.pinned, places.views, places.devices, pluginRows)
+    readonly property var rows: [].concat(places.places, places.pinned, places.views, places.devices, places.servers, pluginRows)
     readonly property int pinnedAt: places.places.length
     readonly property int viewsAt: pinnedAt + places.pinned.length
     readonly property int devicesAt: viewsAt + places.views.length
-    readonly property int pluginsAt: devicesAt + places.devices.length
+    readonly property int serversAt: devicesAt + places.devices.length
+    readonly property int pluginsAt: serversAt + places.servers.length
     // Where a plugin section's rows start in `rows`.
     function sectionAt(index) {
         let at = pluginsAt
@@ -117,7 +155,13 @@ Rectangle {
             return
         if (row.root !== undefined)
             sidebar.target.open(row.path)
-        else
+        else if (row.icon === "server") {
+            if (isBareSmbServer(row)) {
+                showServerMenu(row, serverRows.itemAt(i - serversAt))
+                return
+            }
+            sidebar.openServer(row)
+        } else
             openDrive(row)
         finish()
     }
@@ -138,21 +182,27 @@ Rectangle {
     Keys.onRightPressed: if (!LayoutMirroring.enabled) activate(cursor)
     Keys.onLeftPressed: if (LayoutMirroring.enabled) activate(cursor)
     Keys.onEscapePressed: finish()
-    // A pinned folder is unpinned, a plugin's item taken off the sidebar.
+    // A pinned folder is unpinned, a bookmarked server or a plugin's item
+    // taken off the sidebar; a server merely found on the network stays.
     Keys.onDeletePressed: {
         const row = rows[cursor]
         if (cursor >= pinnedAt && cursor < viewsAt)
             places.unpin(row.path)
+        else if (cursor >= serversAt && cursor < pluginsAt && row.bookmarked)
+            places.forgetServer(row.path)
         else if (row && row.forgettable)
             plugins.forget(row.plugin, row.id)
     }
     // Rows taken away under the keyboard leave it on the last one.
     onRowsChanged: cursor = Math.max(0, Math.min(cursor, rows.length - 1))
 
-    // Alt+⏎ (or the Menu key) on a drive, a folder of Home or Pinned, or
-    // Recents opens its menu beside it; the files' menu stands aside for it.
-    readonly property var keyedDrive: activeFocus && cursor >= devicesAt && cursor < pluginsAt
+    // Alt+⏎ (or the Menu key) on a drive, a server, a folder of Home or
+    // Pinned, or Recents opens its menu beside it; the files' menu stands
+    // aside for it.
+    readonly property var keyedDrive: activeFocus && cursor >= devicesAt && cursor < serversAt
                                       ? driveRows.itemAt(cursor - devicesAt) : null
+    readonly property var keyedServer: activeFocus && cursor >= serversAt && cursor < pluginsAt
+                                       ? serverRows.itemAt(cursor - serversAt) : null
     readonly property var keyedPlace: !activeFocus ? null
                                     : cursor < pinnedAt ? homeRows.itemAt(cursor)
                                     : cursor < viewsAt ? pinRows.itemAt(cursor - pinnedAt) : null
@@ -164,7 +214,7 @@ Rectangle {
             || event.key === Qt.Key_Menu || (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier))
     }
     Keys.onShortcutOverride: (event) => event.accepted = menuKey(event) &&
-        (keyedDrive !== null || keyedPlace !== null ||
+        (keyedDrive !== null || keyedPlace !== null || keyedServer !== null ||
          (keyedView !== null && keyedView.modelData.icon === "recent"))
     // Return has its own handler, which Keys calls before this one.
     Keys.onPressed: (event) => event.accepted = openDriveMenu(event)
@@ -176,6 +226,15 @@ Rectangle {
         driveMenuLoader.active = true
         driveMenuLoader.item.show(row, near, at)
     }
+    function showServerMenu(row, near, at) {
+        serverMenuLoader.active = true
+        const menu = serverMenuLoader.item
+        // What the menu can offer depends on the pane: a selection to upload,
+        // and the share's mount open to download from.
+        menu.hasSelection = pane ? pane.selectedPaths().length > 0 : false
+        menu.canDownload = target ? target.insideMount(row.path) : false
+        menu.show(row, near, at)
+    }
     function openDriveMenu(event) {
         if (!menuKey(event))
             return false
@@ -184,6 +243,8 @@ Rectangle {
         else if (keyedPlace)
             showPlaceMenu(keyedPlace.modelData, cursor >= pinnedAt, keyedPlace, null,
                           event.key === Qt.Key_F10 && !!(event.modifiers & Qt.ShiftModifier))
+        else if (keyedServer)
+            showServerMenu(keyedServer.modelData, keyedServer)
         else if (keyedView && keyedView.modelData.icon === "recent")
             showRecentMenu(keyedView)
         else
@@ -256,11 +317,36 @@ Rectangle {
         function onFormatRequested(disk) { if (sidebar.pane) sidebar.pane.openFormat(disk) }
     }
 
+    Loader {
+        id: serverMenuLoader
+        active: false
+        visible: false
+        source: "ServerMenu.qml"
+    }
+    Connections {
+        target: serverMenuLoader.item
+        function onOpenRequested(server) { sidebar.openServer(server); sidebar.finish() }
+        function onShareRequested(server, share) { sidebar.openShare(server, share); sidebar.finish() }
+        // Uploads send the pane's selection to the share, mounting it first
+        // when it isn't; downloads bring them back to the Downloads folder.
+        function onUploadRequested(server) {
+            if (sidebar.pane)
+                sidebar.target.uploadTo(server.path, sidebar.pane.selectedPaths())
+            sidebar.finish()
+        }
+        function onDownloadRequested(server) {
+            if (sidebar.pane)
+                sidebar.targetFileOps.copyTo(sidebar.pane.selectedPaths(), places.downloadsFolder())
+            sidebar.finish()
+        }
+        function onForgetRequested(server) { places.forgetServer(server.path); sidebar.finish() }
+    }
+
     // The deepest place the current folder sits under.
     readonly property string activePath: {
         let best = ""
         const here = sidebar.target.path
-        for (const list of [places.places, places.pinned, places.views, places.devices,
+        for (const list of [places.places, places.pinned, places.views, places.devices, places.servers,
                             plugins.sections.filter(section => section.view).map(section => section.view)]) {
             for (const p of list) {
                 if (p.path && p.path !== "/" && (here === p.path || here.startsWith(p.path + "/")) && p.path.length > best.length)
@@ -684,6 +770,29 @@ Rectangle {
                         anchors.centerIn: eject
                         visible: driveRow.mounting
                         color: theme.foreground
+                    }
+                }
+            }
+
+            // Remote machines kept in Folio's bookmarks: an SMB server with
+            // its share, or another machine's address. Clicking one connects
+            // to it, as typing its address in the path bar does.
+            SectionLabel { text: qsTr("Servers"); visible: places.servers.length > 0 }
+            Repeater {
+                id: serverRows
+                model: places.servers
+                PlaceRow {
+                    id: serverRow
+                    required property var modelData
+                    required property int index
+                    rowIndex: sidebar.serversAt + index
+                    text: modelData.name
+                    glyph: modelData.icon
+                    detail: modelData.detail
+                    onClicked: sidebar.openServer(serverRow.modelData, serverRow)
+                    TapHandler {
+                        acceptedButtons: Qt.RightButton
+                        onTapped: (point) => sidebar.showServerMenu(serverRow.modelData, null, point.scenePosition)
                     }
                 }
             }

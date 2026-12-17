@@ -160,6 +160,16 @@ public:
     // now on as it moves, until another pane asks for it. Views and servers
     // aren't local folders and leave it where it was.
     Q_INVOKABLE void keepWorkingDirectory();
+    // Uploads `paths` to the share at `uri`: GVfs mounts it (asking for
+    // credentials as it always does) when it isn't mounted already, and the
+    // copy starts once it lands.
+    Q_INVOKABLE void uploadTo(const QString &uri, const QStringList &paths);
+    // Whether the folder shown sits on the share `uri` is mounted at, at any
+    // depth under it, so there are files there to download from.
+    Q_INVOKABLE bool insideMount(const QString &uri) const;
+    // The same question, for the folder at `folderPath` among the mounts GVfs
+    // keeps under `root`: a testable seam, so no live mount is needed.
+    static bool insideMount(const QString &folderPath, const QString &root, const QString &uri);
 
     // Called for org.freedesktop.FileManager1: open a folder, or open the
     // folder holding a file and select it.
@@ -250,6 +260,8 @@ private:
     // a bare server, which lands in the matching home folder.
     QString m_mountName;
     bool m_mountBare = false;
+    // Paths an upload is waiting to copy, once the mount it asked for lands.
+    QStringList m_uploadPaths;
     // The plugin actions running, each with its busy text, oldest first.
     QList<std::pair<int, QString>> m_runs;
     int m_lastRun = 0;

@@ -114,6 +114,9 @@ public:
     Q_INVOKABLE void cut(const QStringList &paths);
     Q_INVOKABLE void yank(const QStringList &paths);
     Q_INVOKABLE void paste(const QString &folder);
+    // Copies `paths` into `folder` without the clipboard: an upload to a
+    // server's share or a download from it, always a copy, never a move.
+    Q_INVOKABLE void copyTo(const QStringList &paths, const QString &folder);
     // Files dropped on a folder: moved when they're on the same drive,
     // copied from another drive, or as Ctrl (copy) and Shift (move) say.
     // Returns Qt::MoveAction when every file moved, Qt::CopyAction when

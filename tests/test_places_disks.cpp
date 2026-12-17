@@ -890,6 +890,7 @@ private slots:
                 property var pinned: []
                 property var views: []
                 property var devices: []
+                property var servers: []
                 signal failed(string message)
                 signal mounted(string volume, string root, string identity, string volumeKey)
                 function unpin(path) {}
@@ -2489,6 +2490,7 @@ private slots:
                         property var pinned: []
                         property var views: []
                         property var devices: []
+                        property var servers: []
                         function unpin(p) {}
                         function hideFromHome(p) {}
                         function mount(volume, identity, volumeKey) {}
@@ -2636,6 +2638,7 @@ private slots:
                         property var pinned: []
                         property var views: [{ name: "Trash", path: "trash:", icon: "trash" }]
                         property var devices: []
+                        property var servers: []
                         function mount(volume, identity, volumeKey) {}
                     }
                     property QtObject plugins: QtObject {
@@ -2792,6 +2795,7 @@ private slots:
                     { path: "/tmp/trash", icon: "trash" }
                 ]
                 property var devices: []
+                property var servers: []
                 signal failed(string message)
                 signal mounted(string volume, string root, string identity, string volumeKey)
                 function unpin(path) {}
@@ -3546,6 +3550,7 @@ private slots:
                         { name: "USB Drive", path: "/run/media/me/USB", icon: "drive", release: "eject", free: 2 * 1024 * 1024 * 1024, identity: "usb-1" },
                         { name: "Backup", path: "", icon: "drive", release: "", free: -1, identity: "disk-1", volume: "/org/freedesktop/UDisks2/block_devices/sda1" }
                     ]
+                    property var servers: []
                     function mount(volume, identity, volumeKey) {
                         win.mountCalls = win.mountCalls.concat([volume])
                         win.mountIdentities = win.mountIdentities.concat([identity || ""])
@@ -3855,6 +3860,168 @@ private slots:
         QCOMPARE(root->property("mountIdentities").toStringList().last(), QString("disk-1"));
         QVERIFY(QMetaObject::invokeMethod(driveMenu, "close"));
         QTRY_VERIFY(!driveMenu->property("visible").toBool());
+    }
+
+    void placesParseSharesOutOfSmbclientsAnswer()
+    {
+        // smbclient -L's answer: a header, a rule of dashes, then one line
+        // per share (name, type, comment). Only the browsable shares (type
+        // Disk) are kept, with the name's own single spaces intact; the
+        // pipes (IPC$) and printers are of no use to open, a name stretched
+        // over whole columns is a wrapped comment rather than a share, and
+        // a "Disk" only inside a comment doesn't make a share of a line.
+        QCOMPARE(Places::parseShares(
+                     "\tSharename       Type      Comment\n"
+                     "\t---------       ----      -------\n"
+                     "\tShared Docs     Disk      Team files\n"
+                     "\tphotos          Disk      Old disk archive\n"
+                     "\tIPC$            IPC       IPC Service (truenas server)\n"
+                     "\tprint$          Printer   HP LaserJet\n"
+                     "\tcolumn  with  runs   Disk  wrapped over lines\n"),
+                 (QStringList({"Shared Docs", "photos"})));
+    }
+
+    void placesServersComeFromRemoteBookmarks()
+    {
+        // A pin (home's folder), a bookmarked SMB server with its share,
+        // and a bare server address: only the last two are servers.
+        QTemporaryDir home;
+        QDir(home.path()).mkpath("Work/hype");
+        QDir().mkpath(home.filePath(".config/gtk-3.0"));
+        write(home.filePath(".config/gtk-3.0/bookmarks"),
+              QUrl::fromLocalFile(home.filePath("Work/hype")).toEncoded() + " Slides\n"
+                  + "smb://truenas.local/photos Photos\n"
+                  + "smb://studio/share\n");
+
+        Places places(home.path());
+        QCOMPARE(places.pinned().size(), 1);
+        QCOMPARE(places.servers().size(), 2);
+        const QVariantMap photos = places.servers().at(0).toMap();
+        QCOMPARE(photos.value("name").toString(), QString("Photos"));
+        QCOMPARE(photos.value("path").toString(), QString("smb://truenas.local/photos"));
+        QCOMPARE(photos.value("icon").toString(), QString("server"));
+        QCOMPARE(photos.value("detail").toString(), QString("SMB"));
+        QCOMPARE(photos.value("host").toString(), QString("truenas.local"));
+        QCOMPARE(photos.value("bookmarked").toBool(), true);
+        // A bookmark without a label goes by the machine's address.
+        const QVariantMap studio = places.servers().at(1).toMap();
+        QCOMPARE(studio.value("name").toString(), QString("studio"));
+        QCOMPARE(studio.value("detail").toString(), QString("SMB"));
+        QCOMPARE(studio.value("bookmarked").toBool(), true);
+
+        // Taking one out leaves the other, the pin, and home's folders.
+        places.forgetServer("smb://truenas.local/photos");
+        QCOMPARE(places.servers().size(), 1);
+        QCOMPARE(places.servers().at(0).toMap().value("path").toString(), QString("smb://studio/share"));
+        QCOMPARE(places.pinned().size(), 1);
+        QFile saved(home.filePath(".config/folio/bookmarks.json"));
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        const QByteArray text = saved.readAll();
+        QVERIFY(!text.contains("truenas"));
+        QVERIFY(text.contains("studio"));
+        QVERIFY(text.contains("hype"));
+
+        // A URI no bookmark holds changes nothing, and says nothing.
+        QSignalSpy failed(&places, &Places::failed);
+        places.forgetServer("smb://nowhere");
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(places.servers().size(), 1);
+    }
+
+    void placesParseAvahiServersOutOfBrowsesAnswer()
+    {
+        // avahi-browse's answer: `+` lines announce a service, `=` lines
+        // resolve it (the answer itself), `-` lines retire one, and `+=`
+        // lines carry TXT records. Only the resolved lines matter; the
+        // hostname is the machine's name when it has one, the address stands
+        // in, spaces inside a field arrive escaped as \032, and a machine
+        // listed twice is kept once, by host.
+        const QVariantList servers = Places::parseAvahiServers(
+            "+;eno1;IPv4;truenas;Microsoft Windows Network;local;truenas.local;192.168.0.162;445;\n"
+            "=;eno1;IPv4;truenas;Microsoft Windows Network;local;truenas.local;192.168.0.162;445;\n"
+            "=;eno1;IPv4;office\\032nas;SMB server;local;office.local;192.168.0.163;445;\n"
+            "=;eno1;IPv4;nas;SMB server;local;;192.168.0.200;445;\n"
+            "=;eno1;IPv4;truenas again;Microsoft Windows Network;local;TRUENAS.local;192.168.0.162;445;\n"
+            "=;eno1;IPv4;half a line;SMB server;local\n"
+            "-;eno1;IPv4;truenas;Microsoft Windows Network;local;truenas.local;192.168.0.162;445;\n"
+            "+=;eno1;IPv4;truenas;workgroup;\n");
+        QCOMPARE(servers.size(), 3);
+        QCOMPARE(servers.at(0).toMap().value("name").toString(), QString("truenas"));
+        QCOMPARE(servers.at(0).toMap().value("path").toString(), QString("smb://truenas.local"));
+        QCOMPARE(servers.at(0).toMap().value("icon").toString(), QString("server"));
+        QCOMPARE(servers.at(0).toMap().value("detail").toString(), QString("SMB"));
+        QCOMPARE(servers.at(0).toMap().value("host").toString(), QString("truenas.local"));
+        QCOMPARE(servers.at(0).toMap().value("bookmarked").toBool(), false);
+        QCOMPARE(servers.at(1).toMap().value("name").toString(), QString("office nas"));
+        QCOMPARE(servers.at(1).toMap().value("host").toString(), QString("office.local"));
+        // Without a hostname, the address names the machine.
+        QCOMPARE(servers.at(2).toMap().value("name").toString(), QString("nas"));
+        QCOMPARE(servers.at(2).toMap().value("path").toString(), QString("smb://192.168.0.200"));
+        QCOMPARE(servers.at(2).toMap().value("host").toString(), QString("192.168.0.200"));
+        // Nothing to take in.
+        QVERIFY(Places::parseAvahiServers("").isEmpty());
+        QVERIFY(Places::parseAvahiServers("Garbage\nwithout\nsemicolons\n").isEmpty());
+    }
+
+    void placesMergeDiscoveredServersWithBookmarks()
+    {
+        // A bookmarked machine keeps its row; the ones avahi found join in
+        // around it, and a found machine already bookmarked (however the
+        // address was written) is not listed twice.
+        QTemporaryDir home;
+        QDir().mkpath(home.filePath(".config/gtk-3.0"));
+        write(home.filePath(".config/gtk-3.0/bookmarks"), "smb://TRUENAS.local/photos Photos\n");
+        Places places(home.path());
+        QCOMPARE(places.servers().size(), 1);
+        // The sidebar is told only when the Servers section really changed.
+        QSignalSpy changed(&places, &Places::changed);
+
+        places.noteDiscoveredServers(
+            "=;eno1;IPv4;truenas;Microsoft Windows Network;local;truenas.local;192.168.0.162;445;\n"
+            "=;eno1;IPv4;nas;SMB server;local;nas.local;192.168.0.200;445;\n");
+        QCOMPARE(places.servers().size(), 2);
+        QCOMPARE(changed.count(), 1);
+        // The bookmark's row stands as it was.
+        QCOMPARE(places.servers().at(0).toMap().value("path").toString(), QString("smb://TRUENAS.local/photos"));
+        QCOMPARE(places.servers().at(0).toMap().value("bookmarked").toBool(), true);
+        // The found one is new, and can't be taken out of the bookmarks
+        // because it was never in them.
+        const QVariantMap nas = places.servers().at(1).toMap();
+        QCOMPARE(nas.value("name").toString(), QString("nas"));
+        QCOMPARE(nas.value("path").toString(), QString("smb://nas.local"));
+        QCOMPARE(nas.value("bookmarked").toBool(), false);
+        places.forgetServer("smb://nas.local");
+        QCOMPARE(places.servers().size(), 2);
+        QCOMPARE(changed.count(), 1);
+
+        // A quiet network (no answer to parse) leaves the last one alone.
+        places.noteDiscoveredServers("+;eno1;IPv4;something else;workgroup\n");
+        QCOMPARE(places.servers().size(), 2);
+        QCOMPARE(changed.count(), 1);
+    }
+
+    void mountsSayWhetherTheShownFolderIsOnAShare()
+    {
+        // GVfs names an SMB mount by the host and share it holds, in lower
+        // case; a folder anywhere under it is on that share, whatever the
+        // address was written as when it was connected.
+        const QString root = "/run/user/1000/gvfs";
+        const QString photos = root + "/smb-share:server=truenas.local,share=photos";
+        QVERIFY(Backend::insideMount(photos, root, "smb://truenas.local/photos"));
+        QVERIFY(Backend::insideMount(photos + "/films/2024", root, "smb://truenas.local/photos"));
+        QVERIFY(Backend::insideMount(photos, root, "cifs://TRUENAS.Local/Photos"));
+        // A bookmark pointing inside the share names it too.
+        QVERIFY(Backend::insideMount(root + "/smb-share:server=truenas.local,share=photos/x/y",
+                                     root, "smb://truenas.local/photos"));
+        // Another machine, another share, another scheme, a bare server, a
+        // folder outside the mount, or a mount elsewhere: none match.
+        QVERIFY(!Backend::insideMount(photos, root, "smb://studio/photos"));
+        QVERIFY(!Backend::insideMount(photos, root, "smb://truenas.local/docs"));
+        QVERIFY(!Backend::insideMount(photos, root, "sftp://truenas.local/photos"));
+        QVERIFY(!Backend::insideMount(photos, root, "smb://truenas.local"));
+        QVERIFY(!Backend::insideMount("/home/me/Work", root, "smb://truenas.local/photos"));
+        QVERIFY(!Backend::insideMount("/elsewhere/smb-share:server=truenas.local,share=photos",
+                                      root, "smb://truenas.local/photos"));
     }
 };
 

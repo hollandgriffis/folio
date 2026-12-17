@@ -45,10 +45,20 @@ Backend::Backend(const QString &home, QObject *parent)
         // The mount's folder is known now, so the plugin's row can light up.
         if (m_plugins)
             m_plugins->mountsChanged();
+        // An upload waited on this mount: the copy starts here, in place of
+        // the pane arriving.
+        if (!m_uploadPaths.isEmpty()) {
+            const QStringList paths = m_uploadPaths;
+            m_uploadPaths.clear();
+            m_fileOps->copyTo(paths, folder);
+            return;
+        }
         arrive(folder);
     });
     connect(&m_mounter, &Mounter::failed, this, [this](const QString &error) {
         setBusy({});
+        // Whatever an upload was waiting for never lands.
+        m_uploadPaths.clear();
         // An empty error is the user cancelling the sign-in: nothing to report.
         if (!error.isEmpty())
             setMessage(tr("Couldn't connect to %1: %2").arg(m_mountName, error));
@@ -509,6 +519,9 @@ void Backend::openItem(const QString &path) {
 }
 
 void Backend::mount(const QString &url, const QString &name, bool verified) {
+    // A plain navigation: any upload's paths are its own and wait for the
+    // mount uploadTo asked for, never this one.
+    m_uploadPaths.clear();
     m_mountBare = QUrl(url).path().isEmpty() || QUrl(url).path() == "/";
     m_mountName = name;
     // Mounted already (by Folio or another app): straight there.
@@ -519,6 +532,66 @@ void Backend::mount(const QString &url, const QString &name, bool verified) {
     }
     setBusy(tr("Connecting to %1…").arg(name));
     m_mounter.mount(url, verified);
+}
+
+// Uploads the selected paths to a server's share: GVfs mounts the share, as
+// it does any address, when it isn't mounted already, and the copy starts
+// once it lands, through the same work the pane's own copies use.
+void Backend::uploadTo(const QString &uri, const QStringList &paths) {
+    if (paths.isEmpty() || !m_fileOps)
+        return;
+    QString problem;
+    const QString address = serverAddress(uri, &problem);
+    if (address.isEmpty()) {
+        if (!problem.isEmpty())
+            setMessage(problem);
+        return;
+    }
+    // Mounted already (by Folio or another app): copy straight there.
+    const QString folder = Mounter::destinationFor(address);
+    if (!folder.isEmpty() && QFileInfo::exists(folder)) {
+        m_fileOps->copyTo(paths, folder);
+        return;
+    }
+    // The mount has to land before the copy can start, so the paths wait for
+    // it, and the mount's answer copies them.
+    m_uploadPaths = paths;
+    m_mountBare = QUrl(address).path().isEmpty() || QUrl(address).path() == "/";
+    m_mountName = QUrl(address).host();
+    setBusy(tr("Connecting to %1…").arg(m_mountName));
+    m_mounter.mount(address, false);
+}
+
+// Whether the folder shown sits on the share `uri` is mounted at. GVfs names
+// an SMB mount by the host and share it holds, so the share is found at any
+// depth under one of those, whatever the address was written as when it was
+// connected.
+bool Backend::insideMount(const QString &uri) const {
+    return insideMount(m_folder.path(), Mounter::root(), uri);
+}
+
+bool Backend::insideMount(const QString &folderPath, const QString &root, const QString &uri) {
+    const QUrl url(uri);
+    if (url.scheme() != "smb" && url.scheme() != "cifs")
+        return false;
+    const QString host = url.host().toLower();
+    // The share is the first path segment, so a bookmark pointing inside one
+    // (smb://nas/media/photos) still names the share it belongs to.
+    const QString share = url.path().section('/', 1, 1);
+    if (host.isEmpty() || share.isEmpty())
+        return false;
+    if (!folderPath.startsWith(root + "/"))
+        return false;
+    const QString name = folderPath.mid(root.size() + 1).section('/', 0, 0);
+    QString mountHost, mountShare;
+    for (const QString &field : name.section(':', 1).split(',')) {
+        if (field.startsWith("server="))
+            mountHost = field.section('=', 1);
+        else if (field.startsWith("share="))
+            mountShare = field.section('=', 1);
+    }
+    // GVfs writes the share in lower case in the mount's directory name.
+    return mountHost.compare(host, Qt::CaseInsensitive) == 0 && mountShare.compare(share, Qt::CaseInsensitive) == 0;
 }
 
 void Backend::arrive(const QString &folder) {

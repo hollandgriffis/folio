@@ -57,6 +57,11 @@ o.window("folio-chooser", { tag = "+floating-window" })
 
 Two things it leaves out. Some apps add their own choices to a dialog (an encoding, say); those aren't shown, and the app keeps its defaults. And the dialog isn't attached to the app's window: it opens as a window of its own, not over the app.
 
+## Network shares
+
+Folio finds the SMB machines on your local network on its own: avahi announces them over mDNS, and a Servers section in the sidebar lists each one. Open a machine to see the shares it offers, and move files between a share and your folders — upload from a selected folder, or download a share's files into your Downloads folder. Nothing to configure and no plugin; the machines come and go with the network, and only the ones you bookmark stay in the sidebar.
+
+![The SMB machines in the sidebar](docs/smb.png)
 
 Files is C++ and Qt Quick. `bin/build` compiles it into `build/folio`, and `bin/test` runs the tests. Omarchy installs it from [omarchy-pkgs](https://github.com/omacom/omarchy-pkgs).
 
